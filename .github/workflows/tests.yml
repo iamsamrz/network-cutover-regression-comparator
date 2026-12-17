@@ -1,0 +1,124 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        if: matrix.python-version == '3.9'
+        run: python -m unittest discover -s tests -v
+      - name: Check out Network Cutover Lab v1.0.0
+        if: matrix.python-version == '3.9'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-lab
+          ref: 46ce0363ed0a913f8d15f3fe4fe438978a93ba77 # v1.0.0
+          path: upstream/lab
+          persist-credentials: false
+      - name: Replay and compare the three Lab regression cases
+        if: matrix.python-version == '3.9'
+        shell: bash
+        run: |
+          python upstream/lab/lab.py --tools-dir "$RUNNER_TEMP/lab-tools" --output "$RUNNER_TEMP/lab-baseline"
+          python examples/replay_lab_comparisons.py --baseline "$RUNNER_TEMP/lab-baseline" \
+            --output "$RUNNER_TEMP/lab-comparisons"
+          jq -e '.status == "pass" and .baseline_reports == 17 and .differences == []' \
+            "$RUNNER_TEMP/lab-comparisons/formatting.json"
+          jq -e '.status == "fail" and any(.differences[];
+                   .file == "parallel-validation/recovery-options.json"
+                   and .path == "/options/0/rollback_slack_seconds" and .before == 0 and .after == -60)' \
+            "$RUNNER_TEMP/lab-comparisons/rollback-slack.json"
+          jq -e '.status == "fail" and any(.differences[];
+                   .file == "rollback-to-closeout/handoff.json"
+                   and .kind == "removed_value" and .before.check == "Site B routing neighbor")' \
+            "$RUNNER_TEMP/lab-comparisons/missing-handoff-item.json"
+          cat "$RUNNER_TEMP/lab-comparisons/"*.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload comparison reviews
+        if: matrix.python-version == '3.9'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: lab-regression-reviews
+          path: |
+            ${{ runner.temp }}/lab-comparisons/*.json
+            ${{ runner.temp }}/lab-comparisons/*.md
+          if-no-files-found: error
+      - name: Run unit tests with coverage
+        if: matrix.python-version == '3.14'
+        run: |
+          python -m pip install 'coverage==7.15.4'
+          python -m coverage run -m unittest discover -s tests -v
+          python -m coverage combine
+          python -m coverage json -o coverage.json
+          {
+            echo '### Cutover regression comparator line and branch coverage'
+            echo '~~~text'
+            python -m coverage report -m
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: matrix.python-version == '3.14'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage
+          path: coverage.json
+          if-no-files-found: error
+      - name: Enforce 95% coverage minimum
+        if: matrix.python-version == '3.14'
+        run: |
+          percent=$(jq -er '.totals.percent_covered | numbers' coverage.json)
+          if ! jq -en --argjson percent "$percent" '$percent >= 95' >/dev/null; then
+            echo "::error::Coverage is $percent%, below the 95% minimum."
+            exit 1
+          fi
+          echo "Coverage is $percent%, meeting the 95% minimum."
+
+  publish-coverage:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: coverage-badge
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: coverage
+      - name: Update badge data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping badge publication for a superseded commit.'
+            exit 0
+          fi
+
+          badge=$(jq -ce '
+            .totals
+            | select(.percent_covered | type == "number" and . >= 0 and . <= 100)
+            | {schemaVersion: 1, label: "coverage",
+               message: (.percent_covered_display + "%"),
+               color: (if .percent_covered >= 90 then "brightgreen"
+                       elif .percent_covered >= 75 then "yellowgreen"
+                       else "orange" end)}
+          ' coverage.json)
+          file_sha=$(gh api "repos/$GITHUB_REPOSITORY/contents?ref=coverage-badge" --jq '.[] | select(.name == "coverage-badge.json") | .sha')
+          jq -nc --arg badge "$badge" --arg sha "$file_sha" '
+            {branch: "coverage-badge", message: "Update coverage badge", content: (($badge + "\n") | @base64)}
+            + (if $sha == "" then {} else {sha: $sha} end)
+          ' | gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/coverage-badge.json" --input -
